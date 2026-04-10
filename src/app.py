@@ -5,14 +5,23 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+import hashlib
+import json
+import secrets
+from typing import Optional
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 import os
 from pathlib import Path
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+# In-memory session store: token -> username
+sessions: dict[str, str] = {}
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -83,13 +92,68 @@ def root():
     return RedirectResponse(url="/static/index.html")
 
 
+# ── Auth helpers ──────────────────────────────────────────────────────────────
+
+def _load_teachers() -> dict:
+    teachers_path = current_dir / "teachers.json"
+    with open(teachers_path) as f:
+        return json.load(f)
+
+
+def _verify_password(stored_hash: str, salt: str, password: str) -> bool:
+    computed = hashlib.sha256((salt + password).encode()).hexdigest()
+    return secrets.compare_digest(computed, stored_hash)
+
+
+def _require_auth(session: Optional[str] = Cookie(None)) -> str:
+    if not session or session not in sessions:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return sessions[session]
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+# ── Auth endpoints ────────────────────────────────────────────────────────────
+
+@app.get("/auth/status")
+def auth_status(session: Optional[str] = Cookie(None)):
+    if session and session in sessions:
+        return {"authenticated": True, "username": sessions[session]}
+    return {"authenticated": False}
+
+
+@app.post("/login")
+def login(request: LoginRequest, response: Response):
+    teachers = _load_teachers()
+    teacher = teachers.get(request.username)
+    if not teacher or not _verify_password(teacher["password_hash"], teacher["salt"], request.password):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = secrets.token_hex(32)
+    sessions[token] = request.username
+    response.set_cookie(key="session", value=token, httponly=True, samesite="strict")
+    return {"message": "Logged in successfully"}
+
+
+@app.post("/logout")
+def logout(response: Response, session: Optional[str] = Cookie(None)):
+    if session and session in sessions:
+        del sessions[session]
+    response.delete_cookie("session")
+    return {"message": "Logged out"}
+
+
+
+
 @app.get("/activities")
 def get_activities():
     return activities
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, _: str = Depends(_require_auth)):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +175,7 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, _: str = Depends(_require_auth)):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
